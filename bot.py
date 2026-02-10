@@ -1,0 +1,267 @@
+import logging
+import asyncio
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.constants import ParseMode
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+
+from config_loader import ConfigLoader
+from data_manager import DataManager
+from rss_fetcher import RSSFetcher
+
+logger = logging.getLogger(__name__)
+
+class RSSBot:
+    def __init__(self):
+        # Load Config
+        self.config_loader = ConfigLoader()
+        self.nacos_config = self.config_loader.load_config()
+        
+        if not self.nacos_config:
+            raise RuntimeError("Could not load configuration from Nacos")
+        
+        self.token = self.config_loader.get_telegram_token()
+        self.admin_ids = set(self.config_loader.get_admin_ids())
+        
+        # Initialize Managers
+        self.data_manager = DataManager()
+        self.rss_fetcher = RSSFetcher()
+        
+        # Scheduler
+        self.scheduler = AsyncIOScheduler()
+        self.scheduler_started = False
+
+    async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await update.message.reply_text(
+            "RSS Pusher Bot\n"
+            "Commands:\n"
+            "/add <url> <name> - Add RSS feed\n"
+            "/remove <url> - Remove RSS feed\n"
+            "/list - List feeds\n"
+            "/interval <time> - Set fetch interval (10s, 30s, 1m, 2m, 5m, 10m)\n"
+            "/help - Show this help"
+        )
+
+    async def help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await self.start_command(update, context)
+
+    def _get_target_chat_id(self, update: Update, args: list):
+        """
+        Resolve target chat ID.
+        In Group: Returns group ID.
+        In Private: If admin, looks for chat_id in args.
+        """
+        chat = update.effective_chat
+        user_id = update.effective_user.id
+        
+        if chat.type in ['group', 'supergroup']:
+            # Optional: Check if user is admin in the group?
+            # For now, we allow commands in group.
+            return chat.id, args
+        
+        if chat.type == 'private':
+            if user_id in self.admin_ids:
+                if not args:
+                    return None, args
+                try:
+                    # Check if first arg is a chat_id (integer)
+                    target_id = int(args[0])
+                    return target_id, args[1:]
+                except ValueError:
+                    return None, args
+            else:
+                return None, args # Not admin
+        
+        return None, args
+
+    async def add_feed(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        args = context.args
+        target_chat_id, remaining_args = self._get_target_chat_id(update, args)
+        
+        if not target_chat_id:
+            await update.message.reply_text("Usage (in group): /add <url> <name>\nUsage (private admin): /add <chat_id> <url> <name>")
+            return
+
+        if len(remaining_args) < 2:
+            await update.message.reply_text("Please provide URL and Name.")
+            return
+
+        url = remaining_args[0]
+        name = " ".join(remaining_args[1:])
+        
+        success, msg = self.data_manager.add_feed(target_chat_id, url, name)
+        await update.message.reply_text(msg)
+        
+        # If this is the first feed, ensure scheduler job exists
+        if success:
+            self._reschedule_chat(target_chat_id, context.application)
+
+    async def remove_feed(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        args = context.args
+        target_chat_id, remaining_args = self._get_target_chat_id(update, args)
+        
+        if not target_chat_id:
+            await update.message.reply_text("Usage: /remove <url> [chat_id if private admin]")
+            return
+
+        if len(remaining_args) < 1:
+            await update.message.reply_text("Please provide URL.")
+            return
+
+        url = remaining_args[0]
+        success, msg = self.data_manager.remove_feed(target_chat_id, url)
+        await update.message.reply_text(msg)
+
+    async def list_feeds(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        args = context.args
+        target_chat_id, _ = self._get_target_chat_id(update, args)
+        
+        if not target_chat_id:
+             # If private and no chat_id provided, maybe list all chats for admin?
+            if update.effective_chat.type == 'private' and update.effective_user.id in self.admin_ids:
+                 all_subs = self.data_manager.get_subscriptions()
+                 msg = "<b>Configured Chats:</b>\n"
+                 for cid, conf in all_subs.items():
+                     msg += f"ID: <code>{cid}</code> | Interval: {conf.get('interval')} | Feeds: {len(conf.get('feeds', []))}\n"
+                 await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+                 return
+            
+            await update.message.reply_text("Usage: /list [chat_id if private admin]")
+            return
+
+        config = self.data_manager.get_chat_config(target_chat_id)
+        feeds = config.get("feeds", [])
+        interval = config.get("interval", "5m")
+        
+        if not feeds:
+            await update.message.reply_text(f"No feeds configured for chat {target_chat_id}. Interval: {interval}")
+            return
+            
+        msg = f"<b>Feeds for chat {target_chat_id} (Interval: {interval}):</b>\n\n"
+        for feed in feeds:
+            msg += f"🔹 <b>{feed['name']}</b>\n{feed['url']}\n\n"
+            
+        await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+
+    async def set_interval(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        args = context.args
+        target_chat_id, remaining_args = self._get_target_chat_id(update, args)
+        
+        if not target_chat_id:
+            await update.message.reply_text("Usage: /interval <value> [chat_id if private admin]")
+            return
+
+        if len(remaining_args) < 1:
+            await update.message.reply_text("Please provide interval (10s, 30s, 1m, 2m, 5m, 10m).")
+            return
+
+        interval = remaining_args[0]
+        success, msg = self.data_manager.set_interval(target_chat_id, interval)
+        await update.message.reply_text(msg)
+        
+        if success:
+            self._reschedule_chat(target_chat_id, context.application)
+
+    def _parse_interval(self, interval_str):
+        unit = interval_str[-1]
+        value = int(interval_str[:-1])
+        if unit == 's':
+            return {'seconds': value}
+        elif unit == 'm':
+            return {'minutes': value}
+        return {'minutes': 5} # Default
+
+    def _reschedule_chat(self, chat_id, application):
+        job_id = f"rss_job_{chat_id}"
+        if self.scheduler.get_job(job_id):
+            self.scheduler.remove_job(job_id)
+        
+        config = self.data_manager.get_chat_config(chat_id)
+        interval_str = config.get("interval", "5m")
+        kwargs = self._parse_interval(interval_str)
+        
+        logger.info(f"Scheduling job for {chat_id} with interval {interval_str}")
+        self.scheduler.add_job(
+            self.check_feeds_job, 
+            IntervalTrigger(**kwargs), 
+            id=job_id,
+            args=[chat_id, application],
+            replace_existing=True
+        )
+
+    async def check_feeds_job(self, chat_id, application):
+        logger.info(f"Running RSS check for chat {chat_id}")
+        config = self.data_manager.get_chat_config(chat_id)
+        feeds = config.get("feeds", [])
+        
+        for feed in feeds:
+            url = feed["url"]
+            name = feed["name"]
+            
+            entries = self.rss_fetcher.fetch(url)
+            if entries is None:
+                continue
+                
+            new_entries = []
+            seen_ids = self.data_manager.get_processed_ids(url)
+            
+            # Process oldest first
+            for entry in reversed(entries):
+                entry_id = self.rss_fetcher.get_entry_id(entry)
+                if entry_id and entry_id not in seen_ids:
+                    new_entries.append((entry, entry_id))
+            
+            if not new_entries:
+                continue
+                
+            logger.info(f"Found {len(new_entries)} new entries for {name} in {chat_id}")
+            
+            sent_ids = []
+            for entry, entry_id in new_entries:
+                msg = self.rss_fetcher.format_entry(entry, name)
+                try:
+                    await application.bot.send_message(
+                        chat_id=chat_id, 
+                        text=msg, 
+                        parse_mode=ParseMode.HTML
+                    )
+                    sent_ids.append(entry_id)
+                    await asyncio.sleep(1) # Avoid rate limits
+                except Exception as e:
+                    logger.error(f"Failed to send message to {chat_id}: {e}")
+            
+            if sent_ids:
+                self.data_manager.add_processed_ids(url, sent_ids)
+
+    def run(self):
+        application = Application.builder().token(self.token).build()
+
+        application.add_handler(CommandHandler("start", self.start_command))
+        application.add_handler(CommandHandler("help", self.help_command))
+        application.add_handler(CommandHandler("add", self.add_feed))
+        application.add_handler(CommandHandler("remove", self.remove_feed))
+        application.add_handler(CommandHandler("list", self.list_feeds))
+        application.add_handler(CommandHandler("interval", self.set_interval))
+
+        # Start Scheduler
+        self.scheduler.start()
+        
+        # Initialize jobs for existing chats
+        all_subs = self.data_manager.get_subscriptions()
+        for chat_id in all_subs:
+            self._reschedule_chat(chat_id, application)
+
+        logger.info("Bot started polling...")
+        application.run_polling()
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        level=logging.INFO
+    )
+    try:
+        bot = RSSBot()
+        bot.run()
+    except Exception as e:
+        logger.error(f"Fatal error: {e}")
