@@ -1,7 +1,7 @@
 import logging
 import asyncio
-from telegram import Update, BotCommand
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import Update, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, ContextTypes, CallbackQueryHandler
 from telegram.constants import ParseMode
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -118,7 +118,40 @@ class RSSBot:
             return
 
         if len(remaining_args) < 1:
-            await update.message.reply_text("Please provide URL.")
+            # Show buttons with existing feeds
+            config = self.data_manager.get_chat_config(target_chat_id)
+            feeds = config.get("feeds", [])
+            
+            if not feeds:
+                await update.message.reply_text("No feeds to remove.")
+                return
+
+            keyboard = []
+            for feed in feeds:
+                # Truncate name if too long for button
+                btn_text = feed['name'][:30]
+                # Store url in callback data (be careful with length limit of 64 bytes)
+                # We might need a safer way if URLs are long. 
+                # For now assuming URL fits or using index might be safer but index can change.
+                # Let's use a hash or just the URL if short enough. 
+                # Telegram callback_data limit is 64 bytes. URLs are often longer.
+                # Better approach: Store a mapping or use index if we lock data? 
+                # Simplest for this scale: Use index in the list, but list might change.
+                # Let's use the full URL and hope it fits? No, likely to fail.
+                # Let's use a temporary mapping or just index and re-verify.
+                # Using index for simplicity here, assuming no concurrent edits.
+                keyboard.append([InlineKeyboardButton(f"❌ {btn_text}", callback_data=f"remove|{target_chat_id}|{feed['url']}")])
+
+            # If URLs are long, callback_data will fail. 
+            # Safe approach: generate a unique ID for each feed or use index.
+            # Let's try to use index for now to be safe with length.
+            keyboard = []
+            for idx, feed in enumerate(feeds):
+                btn_text = feed['name'][:30]
+                keyboard.append([InlineKeyboardButton(f"❌ {btn_text}", callback_data=f"remove_idx|{target_chat_id}|{idx}")])
+
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            await update.message.reply_text("Select a feed to remove:", reply_markup=reply_markup)
             return
 
         url = remaining_args[0]
@@ -165,7 +198,21 @@ class RSSBot:
             return
 
         if len(remaining_args) < 1:
-            await update.message.reply_text("Please provide interval (10s, 30s, 1m, 2m, 5m, 10m).")
+            # Show buttons if no interval provided
+            keyboard = [
+                [
+                    InlineKeyboardButton("10s", callback_data=f"interval|{target_chat_id}|10s"),
+                    InlineKeyboardButton("30s", callback_data=f"interval|{target_chat_id}|30s"),
+                    InlineKeyboardButton("1m", callback_data=f"interval|{target_chat_id}|1m"),
+                ],
+                [
+                    InlineKeyboardButton("2m", callback_data=f"interval|{target_chat_id}|2m"),
+                    InlineKeyboardButton("5m", callback_data=f"interval|{target_chat_id}|5m"),
+                    InlineKeyboardButton("10m", callback_data=f"interval|{target_chat_id}|10m"),
+                ]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            await update.message.reply_text("Please select fetch interval:", reply_markup=reply_markup)
             return
 
         interval = remaining_args[0]
@@ -174,6 +221,48 @@ class RSSBot:
         
         if success:
             self._reschedule_chat(target_chat_id, context.application)
+
+    async def button_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        await query.answer()
+        
+        data = query.data.split("|")
+        action = data[0]
+        
+        if action == "interval":
+            chat_id = data[1]
+            interval = data[2]
+            
+            success, msg = self.data_manager.set_interval(chat_id, interval)
+            
+            if success:
+                self._reschedule_chat(chat_id, context.application)
+                await query.edit_message_text(text=f"Interval updated to {interval}")
+            else:
+                await query.edit_message_text(text=f"Failed: {msg}")
+        
+        elif action == "remove_idx":
+            chat_id = data[1]
+            try:
+                feed_idx = int(data[2])
+                config = self.data_manager.get_chat_config(chat_id)
+                feeds = config.get("feeds", [])
+                
+                if 0 <= feed_idx < len(feeds):
+                    feed_to_remove = feeds[feed_idx]
+                    url = feed_to_remove['url']
+                    name = feed_to_remove['name']
+                    
+                    success, msg = self.data_manager.remove_feed(chat_id, url)
+                    if success:
+                        await query.edit_message_text(text=f"Removed: {name}")
+                    else:
+                        await query.edit_message_text(text=f"Failed to remove: {msg}")
+                else:
+                    await query.edit_message_text(text="Feed not found (list changed?)")
+            except Exception as e:
+                logger.error(f"Remove callback error: {e}")
+                await query.edit_message_text(text="Error processing removal")
 
     def _parse_interval(self, interval_str):
         unit = interval_str[-1]
@@ -255,6 +344,7 @@ class RSSBot:
         application.add_handler(CommandHandler("remove", self.remove_feed))
         application.add_handler(CommandHandler("list", self.list_feeds))
         application.add_handler(CommandHandler("interval", self.set_interval))
+        application.add_handler(CallbackQueryHandler(self.button_handler))
 
         # Start Scheduler
         self.scheduler.start()
