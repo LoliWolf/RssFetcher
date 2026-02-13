@@ -1,6 +1,6 @@
 import logging
 import asyncio
-from telegram import Update
+from telegram import Update, BotCommand
 from telegram.ext import Application, CommandHandler, ContextTypes
 from telegram.constants import ParseMode
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -31,6 +31,18 @@ class RSSBot:
         # Scheduler
         self.scheduler = AsyncIOScheduler()
         self.scheduler_started = False
+
+    async def post_init(self, application: Application):
+        """Set bot commands on startup."""
+        commands = [
+            BotCommand("add", "Add RSS feed"),
+            BotCommand("remove", "Remove RSS feed"),
+            BotCommand("list", "List feeds"),
+            BotCommand("interval", "Set fetch interval"),
+            BotCommand("help", "Show help")
+        ]
+        await application.bot.set_my_commands(commands)
+        logger.info("Bot commands set successfully.")
 
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
@@ -235,7 +247,7 @@ class RSSBot:
                 self.data_manager.add_processed_ids(url, sent_ids)
 
     def run(self):
-        application = Application.builder().token(self.token).build()
+        application = Application.builder().token(self.token).post_init(self.post_init).build()
 
         application.add_handler(CommandHandler("start", self.start_command))
         application.add_handler(CommandHandler("help", self.help_command))
