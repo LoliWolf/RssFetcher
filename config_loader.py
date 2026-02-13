@@ -7,8 +7,8 @@ logger = logging.getLogger(__name__)
 
 class ConfigLoader:
     def __init__(self):
-        self.server_addr = os.getenv("NACOS_SERVER_ADDR", "127.0.0.1:8848")
-        self.namespace = os.getenv("NACOS_NAMESPACE", "")
+        self.server_addr = os.getenv("NACOS_SERVER_ADDR", "192.168.31.234:8848")
+        self.namespace = os.getenv("NACOS_NAMESPACE", "public")
         self.data_id = os.getenv("NACOS_DATA_ID", "rss-pusher-config")
         self.group = os.getenv("NACOS_GROUP", "DEFAULT_GROUP")
         self.username = os.getenv("NACOS_USERNAME", "")
