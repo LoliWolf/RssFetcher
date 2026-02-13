@@ -1,7 +1,7 @@
 import logging
 import asyncio
-from telegram import Update, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, ContextTypes, CallbackQueryHandler
+from telegram import Update, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
+from telegram.ext import Application, CommandHandler, ContextTypes, CallbackQueryHandler, ConversationHandler, MessageHandler, filters
 from telegram.constants import ParseMode
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -11,6 +11,9 @@ from data_manager import DataManager
 from rss_fetcher import RSSFetcher
 
 logger = logging.getLogger(__name__)
+
+# States for ConversationHandler
+WAIT_URL, WAIT_NAME = range(2)
 
 class RSSBot:
     def __init__(self):
@@ -75,39 +78,107 @@ class RSSBot:
         if chat.type == 'private':
             if user_id in self.admin_ids:
                 if not args:
-                    return None, args
+                    # Default to current private chat for admin if no args provided
+                    return chat.id, []
                 try:
                     # Check if first arg is a chat_id (integer)
                     target_id = int(args[0])
                     return target_id, args[1:]
                 except ValueError:
-                    return None, args
+                    # If first arg is not int, assume it's URL for current chat
+                    return chat.id, args
             else:
                 return None, args # Not admin
         
         return None, args
 
-    async def add_feed(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def add_command_entry(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Entry point for /add command. Can be direct or interactive."""
         args = context.args
         target_chat_id, remaining_args = self._get_target_chat_id(update, args)
         
         if not target_chat_id:
             await update.message.reply_text("Usage (in group): /add <url> <name>\nUsage (private admin): /add <chat_id> <url> <name>")
-            return
+            return ConversationHandler.END
 
-        if len(remaining_args) < 2:
-            await update.message.reply_text("Please provide URL and Name.")
-            return
+        # If we have both URL and Name, just do it (Non-interactive)
+        if len(remaining_args) >= 2:
+            url = remaining_args[0]
+            name = " ".join(remaining_args[1:])
+            
+            success, msg = self.data_manager.add_feed(target_chat_id, url, name)
+            await update.message.reply_text(msg)
+            
+            if success:
+                self._reschedule_chat(target_chat_id, context.application)
+            return ConversationHandler.END
 
-        url = remaining_args[0]
-        name = " ".join(remaining_args[1:])
+        # Interactive Mode: Start Conversation
+        # Store target_chat_id for next steps
+        context.user_data['add_target_id'] = target_chat_id
         
+        # If user provided URL but no name
+        if len(remaining_args) == 1:
+            context.user_data['add_url'] = remaining_args[0]
+            await update.message.reply_text(
+                "Please enter the <b>Feed Name</b>:", 
+                parse_mode=ParseMode.HTML,
+                reply_markup=ForceReply(selective=True)
+            )
+            return WAIT_NAME
+        
+        # If nothing provided
+        await update.message.reply_text(
+            "Please enter the <b>RSS URL</b>:", 
+            parse_mode=ParseMode.HTML,
+            reply_markup=ForceReply(selective=True)
+        )
+        return WAIT_URL
+
+    async def handle_url_input(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        url = update.message.text.strip()
+        # Basic validation
+        if not url.startswith('http'):
+            await update.message.reply_text(
+                "Invalid URL. Please start with http/https.\nTry again or /cancel:",
+                reply_markup=ForceReply(selective=True)
+            )
+            return WAIT_URL
+            
+        context.user_data['add_url'] = url
+        await update.message.reply_text(
+            "Got it! Now please enter the <b>Feed Name</b>:", 
+            parse_mode=ParseMode.HTML,
+            reply_markup=ForceReply(selective=True)
+        )
+        return WAIT_NAME
+
+    async def handle_name_input(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        name = update.message.text.strip()
+        url = context.user_data.get('add_url')
+        target_chat_id = context.user_data.get('add_target_id')
+        
+        if not url or not target_chat_id:
+            await update.message.reply_text("Error: Missing context. Please start over with /add.")
+            return ConversationHandler.END
+            
         success, msg = self.data_manager.add_feed(target_chat_id, url, name)
         await update.message.reply_text(msg)
         
-        # If this is the first feed, ensure scheduler job exists
         if success:
             self._reschedule_chat(target_chat_id, context.application)
+            
+        # Clean up
+        context.user_data.pop('add_url', None)
+        context.user_data.pop('add_target_id', None)
+        
+        return ConversationHandler.END
+
+    async def cancel_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        await update.message.reply_text("Operation cancelled.")
+        context.user_data.pop('add_url', None)
+        context.user_data.pop('add_target_id', None)
+        return ConversationHandler.END
 
     async def remove_feed(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         args = context.args
@@ -340,7 +411,18 @@ class RSSBot:
 
         application.add_handler(CommandHandler("start", self.start_command))
         application.add_handler(CommandHandler("help", self.help_command))
-        application.add_handler(CommandHandler("add", self.add_feed))
+        
+        # Add ConversationHandler for /add
+        add_conv_handler = ConversationHandler(
+            entry_points=[CommandHandler("add", self.add_command_entry)],
+            states={
+                WAIT_URL: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_url_input)],
+                WAIT_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.handle_name_input)],
+            },
+            fallbacks=[CommandHandler("cancel", self.cancel_command)],
+        )
+        application.add_handler(add_conv_handler)
+
         application.add_handler(CommandHandler("remove", self.remove_feed))
         application.add_handler(CommandHandler("list", self.list_feeds))
         application.add_handler(CommandHandler("interval", self.set_interval))
