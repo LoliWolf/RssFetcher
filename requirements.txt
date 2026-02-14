@@ -4,3 +4,4 @@ feedparser==6.0.*
 cloudscraper==1.2.*
 apscheduler==3.10.*
 requests==2.*
+curl_cffi==0.7.*

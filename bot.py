@@ -269,25 +269,32 @@ class RSSBot:
             return
 
         if len(remaining_args) < 1:
-            # Show buttons if no interval provided
-            keyboard = [
-                [
-                    InlineKeyboardButton("10s", callback_data=f"interval|{target_chat_id}|10s"),
-                    InlineKeyboardButton("30s", callback_data=f"interval|{target_chat_id}|30s"),
-                    InlineKeyboardButton("1m", callback_data=f"interval|{target_chat_id}|1m"),
-                ],
-                [
-                    InlineKeyboardButton("2m", callback_data=f"interval|{target_chat_id}|2m"),
-                    InlineKeyboardButton("5m", callback_data=f"interval|{target_chat_id}|5m"),
-                    InlineKeyboardButton("10m", callback_data=f"interval|{target_chat_id}|10m"),
-                ]
-            ]
+            # Show buttons with existing feeds
+            config = self.data_manager.get_chat_config(target_chat_id)
+            feeds = config.get("feeds", [])
+            
+            if not feeds:
+                await update.message.reply_text("No feeds to configure.")
+                return
+
+            keyboard = []
+            for idx, feed in enumerate(feeds):
+                btn_text = f"{feed['name'][:20]} ({feed.get('interval', '5m')})"
+                keyboard.append([InlineKeyboardButton(btn_text, callback_data=f"sel_interval|{target_chat_id}|{idx}")])
+
             reply_markup = InlineKeyboardMarkup(keyboard)
-            await update.message.reply_text("Please select fetch interval:", reply_markup=reply_markup)
+            await update.message.reply_text("Select a feed to set interval:", reply_markup=reply_markup)
             return
 
-        interval = remaining_args[0]
-        success, msg = self.data_manager.set_interval(target_chat_id, interval)
+        # If user provides interval directly, we need to know which feed
+        # Usage: /interval <url> <interval>
+        if len(remaining_args) < 2:
+            await update.message.reply_text("Usage: /interval <url> <value> OR use menu")
+            return
+            
+        url = remaining_args[0]
+        interval = remaining_args[1]
+        success, msg = self.data_manager.set_feed_interval(target_chat_id, url, interval)
         await update.message.reply_text(msg)
         
         if success:
@@ -300,17 +307,48 @@ class RSSBot:
         data = query.data.split("|")
         action = data[0]
         
-        if action == "interval":
+        if action == "sel_interval":
             chat_id = data[1]
-            interval = data[2]
+            feed_idx = int(data[2])
             
-            success, msg = self.data_manager.set_interval(chat_id, interval)
+            # Show interval options for this feed
+            keyboard = [
+                [
+                    InlineKeyboardButton("10s", callback_data=f"set_interval|{chat_id}|{feed_idx}|10s"),
+                    InlineKeyboardButton("30s", callback_data=f"set_interval|{chat_id}|{feed_idx}|30s"),
+                    InlineKeyboardButton("1m", callback_data=f"set_interval|{chat_id}|{feed_idx}|1m"),
+                ],
+                [
+                    InlineKeyboardButton("2m", callback_data=f"set_interval|{chat_id}|{feed_idx}|2m"),
+                    InlineKeyboardButton("5m", callback_data=f"set_interval|{chat_id}|{feed_idx}|5m"),
+                    InlineKeyboardButton("10m", callback_data=f"set_interval|{chat_id}|{feed_idx}|10m"),
+                ]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            await query.edit_message_text(text="Select fetch interval:", reply_markup=reply_markup)
+
+        elif action == "set_interval":
+            chat_id = data[1]
+            feed_idx = int(data[2])
+            interval = data[3]
             
-            if success:
-                self._reschedule_chat(chat_id, context.application)
-                await query.edit_message_text(text=f"Interval updated to {interval}")
+            config = self.data_manager.get_chat_config(chat_id)
+            feeds = config.get("feeds", [])
+            
+            if 0 <= feed_idx < len(feeds):
+                feed = feeds[feed_idx]
+                url = feed['url']
+                name = feed['name']
+                
+                success, msg = self.data_manager.set_feed_interval(chat_id, url, interval)
+                
+                if success:
+                    self._reschedule_chat(chat_id, context.application)
+                    await query.edit_message_text(text=f"Interval for <b>{name}</b> set to {interval}", parse_mode=ParseMode.HTML)
+                else:
+                    await query.edit_message_text(text=f"Failed: {msg}")
             else:
-                await query.edit_message_text(text=f"Failed: {msg}")
+                await query.edit_message_text(text="Feed not found (list changed?)")
         
         elif action == "remove_idx":
             chat_id = data[1]
@@ -345,66 +383,91 @@ class RSSBot:
         return {'minutes': 5} # Default
 
     def _reschedule_chat(self, chat_id, application):
-        job_id = f"rss_job_{chat_id}"
-        if self.scheduler.get_job(job_id):
-            self.scheduler.remove_job(job_id)
+        # Remove old jobs for this chat if they exist (old pattern)
+        # But now we have multiple jobs per chat.
+        # It's better to remove all jobs starting with rss_job_{chat_id}
+        # However, APScheduler doesn't support wildcard removal easily.
+        # We can iterate all jobs and remove matching ones.
+        for job in self.scheduler.get_jobs():
+            if job.id.startswith(f"rss_job_{chat_id}"):
+                self.scheduler.remove_job(job.id)
         
-        config = self.data_manager.get_chat_config(chat_id)
-        interval_str = config.get("interval", "5m")
-        kwargs = self._parse_interval(interval_str)
-        
-        logger.info(f"Scheduling job for {chat_id} with interval {interval_str}")
-        self.scheduler.add_job(
-            self.check_feeds_job, 
-            IntervalTrigger(**kwargs), 
-            id=job_id,
-            args=[chat_id, application],
-            replace_existing=True
-        )
-
-    async def check_feeds_job(self, chat_id, application):
-        logger.info(f"Running RSS check for chat {chat_id}")
         config = self.data_manager.get_chat_config(chat_id)
         feeds = config.get("feeds", [])
         
-        for feed in feeds:
-            url = feed["url"]
-            name = feed["name"]
+        for idx, feed in enumerate(feeds):
+            interval_str = feed.get("interval", "5m")
+            kwargs = self._parse_interval(interval_str)
             
-            entries = self.rss_fetcher.fetch(url)
-            if entries is None:
-                continue
-                
-            new_entries = []
-            seen_ids = self.data_manager.get_processed_ids(url)
+            # Unique job ID for each feed
+            # Using index is risky if list changes, but acceptable if we always reschedule whole chat on change.
+            # Using URL hash is better but let's stick to index for simplicity combined with reschedule.
+            # Actually, reschedule is called on add/remove, so index is fine.
+            job_id = f"rss_job_{chat_id}_{idx}"
             
-            # Process oldest first
-            for entry in reversed(entries):
-                entry_id = self.rss_fetcher.get_entry_id(entry)
-                if entry_id and entry_id not in seen_ids:
-                    new_entries.append((entry, entry_id))
+            logger.info(f"Scheduling job for {chat_id} feed {feed['name']} with interval {interval_str}")
+            self.scheduler.add_job(
+                self.check_single_feed_job, 
+                IntervalTrigger(**kwargs), 
+                id=job_id,
+                args=[chat_id, idx, application],
+                replace_existing=True
+            )
+
+    async def check_single_feed_job(self, chat_id, feed_idx, application):
+        logger.info(f"Running RSS check for chat {chat_id} feed index {feed_idx}")
+        config = self.data_manager.get_chat_config(chat_id)
+        feeds = config.get("feeds", [])
+        
+        if not (0 <= feed_idx < len(feeds)):
+            logger.warning(f"Feed index {feed_idx} out of range for chat {chat_id}")
+            return
+
+        feed = feeds[feed_idx]
+        url = feed["url"]
+        name = feed["name"]
+        last_push_date = feed.get("last_push_date", 0)
+        
+        entries = self.rss_fetcher.fetch(url)
+        if entries is None:
+            return
             
-            if not new_entries:
-                continue
-                
-            logger.info(f"Found {len(new_entries)} new entries for {name} in {chat_id}")
+        new_entries = []
+        
+        # Filter by date
+        max_timestamp = last_push_date
+        
+        # Process oldest first to maintain order
+        for entry in reversed(entries):
+            entry_ts = self.rss_fetcher.get_entry_timestamp(entry)
             
-            sent_ids = []
-            for entry, entry_id in new_entries:
-                msg = self.rss_fetcher.format_entry(entry, name)
-                try:
-                    await application.bot.send_message(
-                        chat_id=chat_id, 
-                        text=msg, 
-                        parse_mode=ParseMode.HTML
-                    )
-                    sent_ids.append(entry_id)
-                    await asyncio.sleep(1) # Avoid rate limits
-                except Exception as e:
-                    logger.error(f"Failed to send message to {chat_id}: {e}")
+            # If entry is newer than last push
+            if entry_ts > last_push_date:
+                new_entries.append(entry)
+                if entry_ts > max_timestamp:
+                    max_timestamp = entry_ts
+        
+        if not new_entries:
+            return
             
-            if sent_ids:
-                self.data_manager.add_processed_ids(url, sent_ids)
+        logger.info(f"Found {len(new_entries)} new entries for {name} in {chat_id}")
+        
+        sent_count = 0
+        for entry in new_entries:
+            msg = self.rss_fetcher.format_entry(entry, name)
+            try:
+                await application.bot.send_message(
+                    chat_id=chat_id, 
+                    text=msg, 
+                    parse_mode=ParseMode.HTML
+                )
+                sent_count += 1
+                await asyncio.sleep(1) # Avoid rate limits
+            except Exception as e:
+                logger.error(f"Failed to send message to {chat_id}: {e}")
+        
+        if sent_count > 0:
+            self.data_manager.update_last_push_date(chat_id, url, max_timestamp)
 
     def run(self):
         application = Application.builder().token(self.token).post_init(self.post_init).build()

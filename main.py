@@ -7,6 +7,8 @@ if __name__ == "__main__":
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
         level=logging.INFO
     )
+    # Set rss_fetcher logger to DEBUG for detailed error info
+    logging.getLogger("rss_fetcher").setLevel(logging.DEBUG)
     logger = logging.getLogger(__name__)
 
     try:

@@ -1,6 +1,7 @@
 import json
 import os
 import logging
+import time
 from threading import Lock
 
 logger = logging.getLogger(__name__)
@@ -15,6 +16,31 @@ class DataManager:
         self.subscriptions = self._load_json(self.subscriptions_file)
         self.state = self._load_json(self.state_file)
         self.lock = Lock()
+        self.migrate_data()
+
+    def migrate_data(self):
+        """Migrate old data format to new format."""
+        changed = False
+        current_time = time.time()
+        for chat_id, config in self.subscriptions.items():
+            # Migrate interval to each feed
+            default_interval = config.get("interval", "5m")
+            if "interval" in config:
+                del config["interval"]
+                changed = True
+            
+            for feed in config.get("feeds", []):
+                if "interval" not in feed:
+                    feed["interval"] = default_interval
+                    changed = True
+                if "last_push_date" not in feed or feed["last_push_date"] == 0:
+                    # If 0, initialize to current time to prevent flooding history
+                    feed["last_push_date"] = current_time
+                    changed = True
+        
+        if changed:
+            logger.info("Migrated subscriptions data to new format.")
+            self._save_json(self.subscriptions_file, self.subscriptions)
 
     def _load_json(self, filepath):
         if os.path.exists(filepath):
@@ -40,11 +66,11 @@ class DataManager:
     def get_chat_config(self, chat_id):
         chat_id = str(chat_id)
         if chat_id not in self.subscriptions:
-            self.subscriptions[chat_id] = {"interval": "5m", "feeds": []}
+            self.subscriptions[chat_id] = {"feeds": []}
             self._save_json(self.subscriptions_file, self.subscriptions)
         return self.subscriptions[chat_id]
 
-    def add_feed(self, chat_id, url, name):
+    def add_feed(self, chat_id, url, name, interval="5m"):
         chat_id = str(chat_id)
         config = self.get_chat_config(chat_id)
         # Check if feed already exists
@@ -52,7 +78,12 @@ class DataManager:
             if feed["url"] == url:
                 return False, "Feed already exists"
         
-        config["feeds"].append({"url": url, "name": name})
+        config["feeds"].append({
+            "url": url, 
+            "name": name, 
+            "interval": interval,
+            "last_push_date": time.time() # Initialize to current time
+        })
         self._save_json(self.subscriptions_file, self.subscriptions)
         return True, "Feed added successfully"
 
@@ -70,16 +101,29 @@ class DataManager:
             return True, "Feed removed"
         return False, "Feed not found"
 
-    def set_interval(self, chat_id, interval):
+    def set_feed_interval(self, chat_id, url, interval):
         chat_id = str(chat_id)
         valid_intervals = ["10s", "30s", "1m", "2m", "5m", "10m"]
         if interval not in valid_intervals:
             return False, f"Invalid interval. Choose from: {', '.join(valid_intervals)}"
         
         config = self.get_chat_config(chat_id)
-        config["interval"] = interval
-        self._save_json(self.subscriptions_file, self.subscriptions)
-        return True, f"Interval set to {interval}"
+        for feed in config["feeds"]:
+            if feed["url"] == url:
+                feed["interval"] = interval
+                self._save_json(self.subscriptions_file, self.subscriptions)
+                return True, f"Interval set to {interval} for {feed['name']}"
+        
+        return False, "Feed not found"
+
+    def update_last_push_date(self, chat_id, url, timestamp):
+        chat_id = str(chat_id)
+        config = self.get_chat_config(chat_id)
+        for feed in config["feeds"]:
+            if feed["url"] == url:
+                feed["last_push_date"] = timestamp
+                self._save_json(self.subscriptions_file, self.subscriptions)
+                return
 
     def get_processed_ids(self, url):
         return set(self.state.get(url, []))
